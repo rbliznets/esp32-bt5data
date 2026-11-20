@@ -202,6 +202,8 @@ CBTTask *CBTTask::Instance()
     {
         // Create a new instance if it doesn't exist yet
         theSingleInstance = new CBTTask();
+        // Подписка на task watchdog: ожидание в цикле ограничено TASK_MAX_BLOCK_TIME
+        theSingleInstance->mWdtSubscribe = true;
         // Initialize the base task
         theSingleInstance->CBaseTask::init(BTTASK_NAME, BTTASK_STACKSIZE, BTTASK_PRIOR, BTTASK_LENGTH, BTTASK_CPU, BTTASK_PSRAM);
     }
