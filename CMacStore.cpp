@@ -124,95 +124,48 @@ void CMacStore::addMac(SMac *mac)
  * @return true if changes (additions or removals) are detected between the old and new scans,
  *         false if the sets of MAC addresses and iBeacons are identical.
  */
+namespace
+{
+
+template <typename T>
+bool syncDeviceList(CMacStoreList<T> *&oldList, CMacStoreList<T> *&newList)
+{
+    bool changed = false;
+    for (const auto &var : *oldList)
+    {
+        if (std::find(newList->begin(), newList->end(), var) == newList->end())
+        {
+            changed = true;
+            break;
+        }
+    }
+    if (!changed)
+    {
+        for (const auto &var : *newList)
+        {
+            if (std::find(oldList->begin(), oldList->end(), var) == oldList->end())
+            {
+                changed = true;
+                break;
+            }
+        }
+    }
+    if (changed)
+        std::swap(oldList, newList);
+    newList->clear();
+    return changed;
+}
+
+} // namespace
+
 bool CMacStore::calculate()
 {
-    bool res = false; // Flag indicating if any changes were found
-
-    // Check changes in iBeacon data if iBeacon tracking is enabled
+    bool res = false;
     if (mBeaconEnable)
-    {
-        bool exit = false; // Flag for changes detected in iBeacon data
-
-        // Check if any iBeacons from the previous scan are missing in the current scan (disappeared)
-        for (auto &var : *mOldBeacons)
-        {
-            // If 'var' from old list is not found in the new list, it means it disappeared
-            if (std::find(mNewBeacons->begin(), mNewBeacons->end(), var) == mNewBeacons->end())
-            {
-                exit = true; // A change (disappearance) was found
-                break;       // No need to check further
-            }
-        }
-
-        // If no disappearances were found, check if any *new* iBeacons appeared
-        if (!exit)
-        {
-            for (auto &var : *mNewBeacons)
-            {
-                // If 'var' from new list is not found in the old list, it means it appeared
-                if (std::find(mOldBeacons->begin(), mOldBeacons->end(), var) == mOldBeacons->end())
-                {
-                    exit = true; // A change (appearance) was found
-                    break;       // No need to check further
-                }
-            }
-        }
-
-        // If changes were detected in the iBeacon data
-        if (exit)
-        {
-            res = true; // Indicate that overall changes were found
-            // Swap the old and new data lists for iBeacons
-            CMacStoreList<SBeacon> *tmp = mOldBeacons; // Temporary pointer
-            mOldBeacons = mNewBeacons;             // Old list now points to new data
-            mNewBeacons = tmp;                     // New list now points to old data (for reuse)
-        }
-        // Clear the new data list (which now holds the old data after swap or not) for the next scan cycle
-        mNewBeacons->clear();
-    }
-
-    // Check changes in MAC address data if MAC tracking is enabled
+        res |= syncDeviceList(mOldBeacons, mNewBeacons);
     if (mMacEnable)
-    {
-        bool exit = false; // Flag for changes detected in MAC data
-
-        // Check if any MAC addresses from the previous scan are missing in the current scan (disappeared)
-        for (auto &var : *mOldMacs)
-        {
-            if (std::find(mNewMacs->begin(), mNewMacs->end(), var) == mNewMacs->end())
-            {
-                exit = true; // A change (disappearance) was found
-                break;       // No need to check further
-            }
-        }
-
-        // If no disappearances were found, check if any *new* MAC addresses appeared
-        if (!exit)
-        {
-            for (auto &var : *mNewMacs)
-            {
-                if (std::find(mOldMacs->begin(), mOldMacs->end(), var) == mOldMacs->end())
-                {
-                    exit = true; // A change (appearance) was found
-                    break;       // No need to check further
-                }
-            }
-        }
-
-        // If changes were detected in the MAC address data
-        if (exit)
-        {
-            res = true; // Indicate that overall changes were found
-            // Swap the old and new data lists for MACs
-            CMacStoreList<SMac> *tmp = mOldMacs; // Temporary pointer
-            mOldMacs = mNewMacs;             // Old list now points to new data
-            mNewMacs = tmp;                  // New list now points to old data (for reuse)
-        }
-        // Clear the new data list (which now holds the old data after swap or not) for the next scan cycle
-        mNewMacs->clear();
-    }
-
-    return res; // Return true if any changes were found in either MAC or Beacon data
+        res |= syncDeviceList(mOldMacs, mNewMacs);
+    return res;
 }
 
 #if CONFIG_LOG_DEFAULT_LEVEL > 2
