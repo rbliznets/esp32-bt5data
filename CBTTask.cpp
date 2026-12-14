@@ -31,7 +31,11 @@
 #include <cstring>
 
 #ifdef CONFIG_ESP_TASK_WDT
-#define TASK_MAX_BLOCK_TIME pdMS_TO_TICKS((CONFIG_ESP_TASK_WDT_TIMEOUT_S - 1) * 1000 + 500)
+#if CONFIG_ESP_TASK_WDT_TIMEOUT_S >= 3
+#define TASK_MAX_BLOCK_TIME pdMS_TO_TICKS((CONFIG_ESP_TASK_WDT_TIMEOUT_S * 1000) / 3)
+#else
+#define TASK_MAX_BLOCK_TIME pdMS_TO_TICKS(500)
+#endif
 #else
 #define TASK_MAX_BLOCK_TIME portMAX_DELAY
 #endif
@@ -240,7 +244,8 @@ CBTTask::CBTTask() : CBaseTask(), CLock(true)
     mManufacturerData = nullptr;
     mManufacturerDataSize = 0;
     mMode = EBTMode::Off;
-    mConnect = false;
+    mConnect.store(false);
+    mConnHandle.store(BLE_HS_CONN_HANDLE_NONE);
     mOnRx = nullptr;
 #ifdef CONFIG_BLE_DATA_SECOND_CHANNEL
     mOnRx2 = nullptr;
@@ -554,14 +559,16 @@ int CBTTask::ble_server_gap_event(struct ble_gap_event *event, void *arg)
         if (event->connect.status != 0)
         {
             ESP_LOGW(TAG, "Connection failed");
-            CBTTask::Instance()->mConnect = false;
+            CBTTask::Instance()->mConnHandle.store(BLE_HS_CONN_HANDLE_NONE);
+            CBTTask::Instance()->mConnect.store(false);
             /* Connection failed - resume advertising */
             ble_advertise_data();
         }
         else
         {
             ESP_LOGI(TAG, "Connection established");
-            CBTTask::Instance()->mConnect = true;
+            CBTTask::Instance()->mConnHandle.store(event->connect.conn_handle);
+            CBTTask::Instance()->mConnect.store(true);
 #ifdef CONFIG_BLE_DATA_PAIRING
             {
                 // Сопряжение предлагаем сами: новый клиент сопрягается по Just Works,
@@ -600,7 +607,8 @@ int CBTTask::ble_server_gap_event(struct ble_gap_event *event, void *arg)
     case BLE_GAP_EVENT_DISCONNECT:
         // Disconnection event
         ESP_LOGW(TAG, "disconnect; reason=%d", event->disconnect.reason);
-        CBTTask::Instance()->mConnect = false;
+        CBTTask::Instance()->mConnect.store(false);
+        CBTTask::Instance()->mConnHandle.store(BLE_HS_CONN_HANDLE_NONE);
         // Call the disconnection callback
         if (CBTTask::Instance()->mOnConnect != nullptr)
             CBTTask::Instance()->mOnConnect(false);
@@ -975,7 +983,8 @@ void CBTTask::deinit_bt()
     mOnRx2 = nullptr;
 #endif
     mMode = EBTMode::Off;
-    mConnect = false;
+    mConnect.store(false);
+    mConnHandle.store(BLE_HS_CONN_HANDLE_NONE);
 }
 
 /**
@@ -1021,7 +1030,8 @@ void CBTTask::sendWaiting()
 
     while (xQueuePeek(mTxQueue, &msg, 0) == pdTRUE)
     {
-        if (!mConnect)
+        const uint16_t connHandle = mConnHandle.load();
+        if (!mConnect.load() || (connHandle == BLE_HS_CONN_HANDLE_NONE))
         {
             TRACE_WARNING("BLE Tx: not connected", msg.shortParam);
             dropWaiting();
@@ -1036,7 +1046,7 @@ void CBTTask::sendWaiting()
             // the requests of the peer (ATT error "insufficient resources").
             struct os_mempool *pool = txom->om_omp->omp_pool;
             if (pool->mp_num_free > (pool->mp_num_blocks / 4))
-                er = ble_gatts_notify_custom(1, ble_spp_svc_gatt_read_val_handle, txom);
+                er = ble_gatts_notify_custom(connHandle, ble_spp_svc_gatt_read_val_handle, txom);
             else
                 os_mbuf_free_chain(txom);
         }
@@ -1219,12 +1229,13 @@ void CBTTask::run()
                 break;
             case MSG_WRITE_DATA2:
                 // Send data via the second channel
-                if (mConnect && (!skip))
+                if (mConnect.load() && (mConnHandle.load() != BLE_HS_CONN_HANDLE_NONE) && (!skip))
                 {
+                    const uint16_t connHandle = mConnHandle.load();
                     for (n = 0; n < 5; n++)
                     {
                         txom = ble_hs_mbuf_from_flat(msg.msgBody, msg.shortParam);
-                        if ((er = ble_gatts_notify_custom(1, ble_spp_svc_gatt_read_val_handle2, txom)) != 0)
+                        if ((er = ble_gatts_notify_custom(connHandle, ble_spp_svc_gatt_read_val_handle2, txom)) != 0)
                         {
                             vTaskDelay(pdMS_TO_TICKS(100));
                         }
@@ -1265,7 +1276,7 @@ void CBTTask::run()
                 mManufacturerData = (uint8_t *)msg.msgBody;
                 mManufacturerDataSize = msg.shortParam;
                 unlock();
-                if ((mMode == EBTMode::Data) && (!mConnect) && (ble_hs_synced()))
+                if ((mMode == EBTMode::Data) && (!mConnect.load()) && (ble_hs_synced()))
                 {
 #ifdef CONFIG_BT_NIMBLE_EXT_ADV
                     ble_gap_ext_adv_stop(1);

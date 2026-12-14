@@ -46,7 +46,7 @@
 #endif
 
 #define BTTASK_NAME "bt"			///< Task name for debugging.
-#define BTTASK_STACKSIZE (3 * 1024) ///< Task stack size.
+#define BTTASK_STACKSIZE (4 * 1024) ///< Task stack size.
 #define BTTASK_PRIOR (2)			///< Task priority.
 #define BTTASK_LENGTH (30)			///< Task receive queue length.
 #define BTTASK_TX_LENGTH (64)		///< Main channel transmit queue length.
@@ -158,7 +158,8 @@ private:
 
 protected:
 	EBTMode mMode = EBTMode::Off; ///< Current operation mode.
-	bool mConnect = false;		  ///< Connection flag.
+	std::atomic<bool> mConnect{false};		 ///< Connection flag.
+	std::atomic<uint16_t> mConnHandle{0xffff}; ///< Active BLE GAP connection handle.
 	onBLEDataRx *mOnRx = nullptr; ///< Callback function for receiving data on the main channel.
 #ifdef CONFIG_BLE_DATA_SECOND_CHANNEL
 	onBLEDataRx *mOnRx2 = nullptr; ///< Callback function for receiving data on the second channel.
