@@ -76,31 +76,36 @@ const struct ble_gatt_chr_def CBTTask::gatt_svr_chrs[] = {
         /* SPP service support */
         .uuid = (ble_uuid_t *)&chr_uuid,
         .access_cb = ble_svc_gatt_handler,               // Callback for handling characteristic access
+        .arg = nullptr,                                  // No user argument
+        .descriptors = nullptr,                          // No descriptors
         .flags = BLE_DATA_CHR_FLAGS,                     // Write and notify allowed
+        .min_key_size = 0,                               // No additional key size requirement
         .val_handle = &ble_spp_svc_gatt_read_val_handle, // Pointer to the value handle
+        .cpfd = nullptr,                                 // No presentation format descriptor
     },
 #ifdef CONFIG_BLE_DATA_SECOND_CHANNEL
     {
         .uuid = (ble_uuid_t *)&chr_uuid2,
         .access_cb = ble_svc_gatt_handler2, // Callback for second channel
+        .arg = nullptr,                     // No user argument
+        .descriptors = nullptr,             // No descriptors
         .flags = BLE_DATA_CHR_FLAGS,
+        .min_key_size = 0,
         .val_handle = &ble_spp_svc_gatt_read_val_handle2,
+        .cpfd = nullptr,
     },
 #endif
-    {
-        0, /* No more characteristics in this service */
-    }};
+    { /* No more characteristics in this service */ }};
 
 // Definition of GATT service
 const struct ble_gatt_svc_def CBTTask::gatt_svr_svcs[] = {
     {
         .type = BLE_GATT_SVC_TYPE_PRIMARY, // Primary service
         .uuid = (ble_uuid_t *)&svs_uuid,   // Service UUID
+        .includes = nullptr,               // No included services
         .characteristics = gatt_svr_chrs   // Array of characteristics
     },
-    {
-        0, /* No more services */
-    }};
+    { /* No more services */ }};
 
 static const char *TAG = "BTTask"; // Tag for logging
 
