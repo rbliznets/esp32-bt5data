@@ -121,7 +121,7 @@ TEST_CASE("CMacStore_getData_macAndBeacon_roundtrip", "[ble]")
 	TEST_ASSERT_EQUAL_UINT16(3 + 7 + 22, size);
 
 	{
-		json parsed = CMacStore::data2json(data);
+		json parsed = CMacStore::data2json(data, size);
 		TEST_ASSERT_EQUAL_INT(2, parsed.size());
 	}
 	delete[] data;

@@ -6,6 +6,8 @@
     \date 16.09.2025
 */
 #include "CMacStore.h"
+#include <climits>
+#include <cstdio>
 #include <cstring>
 #include <algorithm>
 #include "esp_log.h"
@@ -13,6 +15,8 @@
 #if CONFIG_LOG_DEFAULT_LEVEL > 2
 static const char *TAG = "CMacStore"; ///< Tag for logging
 #endif
+
+static constexpr size_t kMaxStoreEntries = 255;
 
 /**
  * @brief Constructor for the CMacStore class
@@ -31,30 +35,6 @@ CMacStore::CMacStore(bool beacon, bool mac, CMacStoreList<std::array<uint8_t, 6>
 {
     // Check that at least one mode is enabled. This is a critical requirement.
     assert(beacon || mac);
-
-    // Create lists to store data from old and new scans
-    mOldBeacons = new CMacStoreList<SBeacon>; ///< List of iBeacons from the previous scan
-    mNewBeacons = new CMacStoreList<SBeacon>; ///< List of iBeacons from the current scan
-    mOldMacs = new CMacStoreList<SMac>;       ///< List of MAC addresses from the previous scan
-    mNewMacs = new CMacStoreList<SMac>;       ///< List of MAC addresses from the current scan
-}
-
-/**
- * @brief Destructor for the CMacStore class
- *
- * Frees the memory allocated for the data lists (old/new for both MACs and Beacons).
- * Also frees the memory for the white list if it was provided during construction.
- */
-CMacStore::~CMacStore()
-{
-    // Free the memory of all dynamically allocated lists
-    delete mNewMacs;    // Delete the list storing current scan MACs
-    delete mOldMacs;    // Delete the list storing previous scan MACs
-    delete mNewBeacons; // Delete the list storing current scan Beacons
-    delete mOldBeacons; // Delete the list storing previous scan Beacons
-    // Free the whitelist if it was created and stored
-    if (mWhiteList != nullptr)
-        delete mWhiteList;
 }
 
 /**
@@ -69,12 +49,20 @@ CMacStore::~CMacStore()
  */
 void CMacStore::addBeacon(SBeacon *data)
 {
-    if (mBeaconEnable)
+    if (!mBeaconEnable || (data == nullptr))
+        return;
+
+    auto it = std::find(mNewBeacons.begin(), mNewBeacons.end(), *data);
+    if (it != mNewBeacons.end())
     {
-        // Add the received data to the new iBeacon list
-        mNewBeacons->push_back(*data);
+        it->rssi = data->rssi;
+        it->power = data->power;
+        return;
     }
-    // If mBeaconEnable is false, the data is simply ignored.
+    if (mNewBeacons.size() < kMaxStoreEntries)
+    {
+        mNewBeacons.push_back(*data);
+    }
 }
 
 /**
@@ -90,27 +78,26 @@ void CMacStore::addBeacon(SBeacon *data)
  */
 void CMacStore::addMac(SMac *mac)
 {
-    if (mMacEnable)
+    if (!mMacEnable || (mac == nullptr))
+        return;
+
+    // Check if there is a whitelist configured
+    if (mWhiteList != nullptr)
     {
-        // Check if there is a whitelist configured
-        if (mWhiteList != nullptr)
-        {
-            // Search for the MAC address in the whitelist
-            // std::find returns an iterator to the end if the element is not found
-            if (std::find(mWhiteList->begin(), mWhiteList->end(), mac->mac) != mWhiteList->end())
-            {
-                // If the address is found in the whitelist, add it to the new list
-                mNewMacs->push_back(*mac);
-            }
-            // If the address is not in the whitelist, it is ignored.
-        }
-        else
-        {
-            // If no whitelist is configured, add all MAC addresses to the new list
-            mNewMacs->push_back(*mac);
-        }
+        if (std::find(mWhiteList->begin(), mWhiteList->end(), mac->mac) == mWhiteList->end())
+            return;
     }
-    // If mMacEnable is false, the data is simply ignored.
+
+    auto it = std::find(mNewMacs.begin(), mNewMacs.end(), *mac);
+    if (it != mNewMacs.end())
+    {
+        it->rssi = mac->rssi;
+        return;
+    }
+    if (mNewMacs.size() < kMaxStoreEntries)
+    {
+        mNewMacs.push_back(*mac);
+    }
 }
 
 /**
@@ -128,12 +115,12 @@ namespace
 {
 
 template <typename T>
-bool syncDeviceList(CMacStoreList<T> *&oldList, CMacStoreList<T> *&newList)
+bool syncDeviceList(CMacStoreList<T> &oldList, CMacStoreList<T> &newList)
 {
     bool changed = false;
-    for (const auto &var : *oldList)
+    for (const auto &var : oldList)
     {
-        if (std::find(newList->begin(), newList->end(), var) == newList->end())
+        if (std::find(newList.begin(), newList.end(), var) == newList.end())
         {
             changed = true;
             break;
@@ -141,9 +128,9 @@ bool syncDeviceList(CMacStoreList<T> *&oldList, CMacStoreList<T> *&newList)
     }
     if (!changed)
     {
-        for (const auto &var : *newList)
+        for (const auto &var : newList)
         {
-            if (std::find(oldList->begin(), oldList->end(), var) == oldList->end())
+            if (std::find(oldList.begin(), oldList.end(), var) == oldList.end())
             {
                 changed = true;
                 break;
@@ -152,7 +139,7 @@ bool syncDeviceList(CMacStoreList<T> *&oldList, CMacStoreList<T> *&newList)
     }
     if (changed)
         std::swap(oldList, newList);
-    newList->clear();
+    newList.clear();
     return changed;
 }
 
@@ -180,14 +167,14 @@ void CMacStore::debug()
 {
     ESP_LOGI(TAG, "== olds ==");
     // Print information about MAC addresses from the previous scan
-    for (auto &var : *mOldMacs)
+    for (auto &var : mOldMacs)
     {
         ESP_LOGW(TAG, "mac rssi:%d dBm", var.rssi); // Log RSSI value
         ESP_LOG_BUFFER_HEX(TAG, var.mac.data(), 6); // Log the 6-byte MAC address in hex
     }
 
     // Print information about iBeacons from the previous scan
-    for (auto &var : *mOldBeacons)
+    for (auto &var : mOldBeacons)
     {
         ESP_LOGE(TAG, "Beacon %d:%d rssi:%d dBm, pwr: %d dBm", var.major, var.minor, var.rssi, var.power);
         ESP_LOG_BUFFER_HEX(TAG, var.uuid.data(), 16); // Log the 16-byte UUID in hex
@@ -209,50 +196,64 @@ void CMacStore::debug()
  */
 uint8_t *CMacStore::getData(uint16_t &size)
 {
-    // Calculate the total size of the output buffer:
+    // Calculate the total size of the output buffer in size_t to prevent uint16_t overflow:
     // 3 bytes header (format id + MAC count + Beacon count, always written below)
     //               + (number of MACs in old list * 7 bytes per MAC [6 for addr + 1 for RSSI])
     //               + (number of iBeacons in old list * 22 bytes per Beacon [16 UUID + 2 Major + 2 Minor + 1 Pwr + 1 RSSI])
-    size = 3 + mOldMacs->size() * 7 + mOldBeacons->size() * 22;
+    const size_t macCount = std::min<size_t>(mOldMacs.size(), kMaxStoreEntries);
+    const size_t beaconCount = std::min<size_t>(mOldBeacons.size(), kMaxStoreEntries);
+    const size_t totalSize = 3 + (macCount * 7) + (beaconCount * 22);
 
-    // If there is no actual device data (only the 3-byte header), return nullptr
-    if (size == 3)
+    // If there is no actual device data (only the 3-byte header) or size overflows uint16_t, return nullptr
+    if ((totalSize == 3) || (totalSize > UINT16_MAX))
+    {
+        size = 0;
         return nullptr;
+    }
+    size = static_cast<uint16_t>(totalSize);
 
     // Allocate memory for the data buffer based on the calculated size
     uint8_t *data = new uint8_t[size];
 
     // Form the header at the beginning of the buffer
-    data[0] = 0x08;             // Data format identifier (arbitrary, defined by application protocol)
-    data[1] = mOldMacs->size(); // Number of MAC addresses included in the buffer
+    data[0] = 0x08;                           // Data format identifier (arbitrary, defined by application protocol)
+    data[1] = static_cast<uint8_t>(macCount); // Number of MAC addresses included in the buffer
 
-    uint16_t index = 2; // Index for writing data into the buffer, starting after the 3-byte header
+    size_t index = 2; // Index for writing data into the buffer
 
     // Copy MAC address data into the buffer
-    for (auto &var : *mOldMacs)
+    size_t writtenMacs = 0;
+    for (const auto &var : mOldMacs)
     {
+        if (writtenMacs >= macCount)
+            break;
         std::memcpy(&data[index], var.mac.data(), 6); // Copy the 6-byte MAC address
         index += 6;                                   // Move index forward by 6 bytes
-        data[index] = (uint8_t)var.rssi;              // Copy the RSSI value (cast to uint8_t)
+        data[index] = static_cast<uint8_t>(var.rssi); // Copy the RSSI value (cast to uint8_t)
         index++;                                      // Move index forward by 1 byte
+        ++writtenMacs;
     }
 
-    data[index] = mOldBeacons->size(); // Number of iBeacons included in the buffer
+    data[index] = static_cast<uint8_t>(beaconCount); // Number of iBeacons included in the buffer
     index++;
 
     // Copy iBeacon data into the buffer
-    for (auto &var : *mOldBeacons)
+    size_t writtenBeacons = 0;
+    for (const auto &var : mOldBeacons)
     {
+        if (writtenBeacons >= beaconCount)
+            break;
         std::memcpy(&data[index], var.uuid.data(), 16); // Copy the 16-byte UUID
         index += 16;                                    // Move index forward by 16 bytes
         std::memcpy(&data[index], &var.major, 2);       // Copy the 2-byte Major number (assumes little-endian storage in buffer)
         index += 2;                                     // Move index forward by 2 bytes
         std::memcpy(&data[index], &var.minor, 2);       // Copy the 2-byte Minor number (assumes little-endian storage in buffer)
         index += 2;                                     // Move index forward by 2 bytes
-        data[index] = (uint8_t)var.power;               // Copy the power value (cast to uint8_t)
+        data[index] = static_cast<uint8_t>(var.power);  // Copy the power value (cast to uint8_t)
         index++;                                        // Move index forward by 1 byte
-        data[index] = (uint8_t)var.rssi;                // Copy the RSSI value (cast to uint8_t)
+        data[index] = static_cast<uint8_t>(var.rssi);   // Copy the RSSI value (cast to uint8_t)
         index++;                                        // Move index forward by 1 byte
+        ++writtenBeacons;
     }
 
     return data; // Return the pointer to the allocated buffer
@@ -271,15 +272,15 @@ json CMacStore::getJSON()
     json beacon = json::array(); // Initialize the root JSON array
 
     // Process MAC addresses from the old list
-    for (auto &var : *mOldMacs)
+    for (const auto &var : mOldMacs)
     {
         json j;               // Create a JSON object for this MAC entry
         std::string str = ""; // String to hold the MAC address in hex format
         char tmp[4];          // Temporary buffer for sprintf (e.g., "AA\0")
         // Convert each byte of the MAC address to a two-digit hex string
-        for (auto &x : var.mac)
+        for (const auto &x : var.mac)
         {
-            std::sprintf(tmp, "%02x", x); // Format byte as two-digit hex (e.g., 255 -> "ff")
+            std::snprintf(tmp, sizeof(tmp), "%02x", x); // Format byte as two-digit hex (e.g., 255 -> "ff")
             str += tmp;                   // Append to the full MAC string
         }
         j["mac"] = str;       // Add the formatted MAC string to the JSON object
@@ -288,15 +289,15 @@ json CMacStore::getJSON()
     }
 
     // Process iBeacons from the old list
-    for (auto &var : *mOldBeacons)
+    for (const auto &var : mOldBeacons)
     {
         json j;               // Create a JSON object for this iBeacon entry
         std::string str = ""; // String to hold the UUID in hex format
         char tmp[4];          // Temporary buffer for sprintf
         // Convert each byte of the UUID to a two-digit hex string
-        for (auto &x : var.uuid)
+        for (const auto &x : var.uuid)
         {
-            std::sprintf(tmp, "%02x", x); // Format byte as two-digit hex
+            std::snprintf(tmp, sizeof(tmp), "%02x", x); // Format byte as two-digit hex
             str += tmp;                   // Append to the full UUID string
         }
         j["uuid"] = str;        // Add the formatted UUID string to the JSON object
@@ -319,53 +320,62 @@ json CMacStore::getJSON()
  * @param data Pointer to the binary buffer (format: [format id][MAC count][MAC entries][beacon count][beacon entries]).
  * @return A nlohmann::json object containing an array of device data parsed from the buffer.
  */
-json CMacStore::data2json(uint8_t *data)
+json CMacStore::data2json(const uint8_t *data, size_t len)
 {
     json beacon = json::array(); // Initialize the root JSON array
-    uint16_t szmac = data[1];    // Read the number of MAC addresses from the header (byte 1)
-    uint16_t index = 2;          // MAC data follows immediately after the 2-byte format id/MAC count
+    if ((data == nullptr) || (len < 3))
+        return beacon;
+
+    const uint16_t szmac = data[1]; // Read the number of MAC addresses from the header (byte 1)
+    size_t index = 2;               // MAC data follows immediately after the 2-byte format id/MAC count
+    if ((static_cast<size_t>(szmac) * 7 + 1) > (len - index))
+        return beacon;
 
     // Parse MAC address entries
     for (uint16_t i = 0; i < szmac; i++)
     {
         json j;               // Create a JSON object for this MAC entry
-        std::string str = ""; // String to hold the MAC address in hex format
+        std::string str;      // String to hold the MAC address in hex format
+        str.reserve(12);
         char tmp[4];          // Temporary buffer for sprintf
         // Convert the next 6 bytes (the MAC address) to a hex string
-        for (size_t i = 0; i < 6; i++)
+        for (size_t k = 0; k < 6; k++)
         {
-            std::sprintf(tmp, "%02x", data[index + i]); // Format byte as two-digit hex
-            str += tmp;                                 // Append to the full MAC string
+            std::snprintf(tmp, sizeof(tmp), "%02x", data[index + k]); // Format byte as two-digit hex
+            str += tmp;                                               // Append to the full MAC string
         }
-        j["mac"] = str;                        // Add the formatted MAC string to the JSON object
-        j["rssi"] = (int8_t)(data[index + 6]); // Read the RSSI value (byte after MAC address) and cast back to int8_t
-        index += 7;                            // Move index forward by 7 bytes (6 for MAC + 1 for RSSI)
-        beacon.push_back(j);                   // Add this MAC's JSON object to the main array
+        j["mac"] = str;                                     // Add the formatted MAC string to the JSON object
+        j["rssi"] = static_cast<int8_t>(data[index + 6]);   // Read the RSSI value and cast back to int8_t
+        index += 7;                                         // Move index forward by 7 bytes (6 for MAC + 1 for RSSI)
+        beacon.push_back(j);                                // Add this MAC's JSON object to the main array
     }
 
     // The iBeacon count byte follows right after the MAC entries, not at a fixed offset
-    uint16_t szgbeacon = data[index];
+    const uint16_t szgbeacon = data[index];
     index++;
+    if ((static_cast<size_t>(szgbeacon) * 22) > (len - index))
+        return beacon;
 
     // Parse iBeacon entries
     for (uint16_t i = 0; i < szgbeacon; i++)
     {
         json j;               // Create a JSON object for this iBeacon entry
-        std::string str = ""; // String to hold the UUID in hex format
+        std::string str;      // String to hold the UUID in hex format
+        str.reserve(32);
         char tmp[4];          // Temporary buffer for sprintf
         // Convert the next 16 bytes (the UUID) to a hex string
-        for (size_t i = 0; i < 16; i++)
+        for (size_t k = 0; k < 16; k++)
         {
-            std::sprintf(tmp, "%02x", data[index + i]); // Format byte as two-digit hex
-            str += tmp;                                 // Append to the full UUID string
+            std::snprintf(tmp, sizeof(tmp), "%02x", data[index + k]); // Format byte as two-digit hex
+            str += tmp;                                               // Append to the full UUID string
         }
         j["uuid"] = str; // Add the formatted UUID string to the JSON object
         // Read the Major number (2 bytes, little-endian format in buffer)
-        j["major"] = (data[index + 16]) + (data[index + 17] << 8);
+        j["major"] = static_cast<uint16_t>(data[index + 16]) | (static_cast<uint16_t>(data[index + 17]) << 8);
         // Read the Minor number (2 bytes, little-endian format in buffer)
-        j["minor"] = (data[index + 18]) + (data[index + 19] << 8);
-        j["pwr"] = (int8_t)(data[index + 20]);  // Read the power value and cast back to int8_t
-        j["rssi"] = (int8_t)(data[index + 21]); // Read the RSSI value and cast back to int8_t
+        j["minor"] = static_cast<uint16_t>(data[index + 18]) | (static_cast<uint16_t>(data[index + 19]) << 8);
+        j["pwr"] = static_cast<int8_t>(data[index + 20]);  // Read the power value and cast back to int8_t
+        j["rssi"] = static_cast<int8_t>(data[index + 21]); // Read the RSSI value and cast back to int8_t
         index += 22;                            // Move index forward by 22 bytes (16 UUID + 2 Major + 2 Minor + 1 Pwr + 1 RSSI)
         beacon.push_back(j);                    // Add this iBeacon's JSON object to the main array
     }
@@ -381,6 +391,6 @@ json CMacStore::data2json(uint8_t *data)
  */
 void CMacStore::clear()
 {
-    mOldBeacons->clear(); // Remove all elements from the old iBeacon list
-    mOldMacs->clear();    // Remove all elements from the old MAC list
+    mOldBeacons.clear(); // Remove all elements from the old iBeacon list
+    mOldMacs.clear();    // Remove all elements from the old MAC list
 }

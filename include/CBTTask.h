@@ -91,7 +91,7 @@ struct SBeacon
 	 */
 	bool operator==(const SBeacon &other) const
 	{
-		return (this->uuid == other.uuid) && (this->major == other.major) && (this->minor == other.minor) && (this->rssi == other.rssi);
+		return (this->uuid == other.uuid) && (this->major == other.major) && (this->minor == other.minor);
 	}
 };
 
@@ -157,14 +157,14 @@ private:
 	static const struct ble_gatt_chr_def gatt_svr_chrs[]; ///< Service characteristics configuration.
 
 protected:
-	EBTMode mMode = EBTMode::Off; ///< Current operation mode.
+	std::atomic<EBTMode> mMode{EBTMode::Off}; ///< Current operation mode.
 	std::atomic<bool> mConnect{false};		 ///< Connection flag.
 	std::atomic<uint16_t> mConnHandle{0xffff}; ///< Active BLE GAP connection handle.
 	onBLEDataRx *mOnRx = nullptr; ///< Callback function for receiving data on the main channel.
 #ifdef CONFIG_BLE_DATA_SECOND_CHANNEL
 	onBLEDataRx *mOnRx2 = nullptr; ///< Callback function for receiving data on the second channel.
 #endif
-	onBLEConnect *mOnConnect = nullptr; ///< Callback function for connection events.
+	std::atomic<onBLEConnect *> mOnConnect{nullptr}; ///< Callback function for connection events.
 
 	QueueHandle_t mTxQueue = nullptr; ///< Main channel data which the stack has not taken yet.
 	bool mTxWait = false;			  ///< The stack refused the first message of mTxQueue.
@@ -236,7 +236,7 @@ protected:
 	uint32_t mBeaconSleepTime = 5000;		///< Sleep time between scans (ms)
 	std::unique_ptr<CSoftwareTimer> mBeaconTimer; ///< Timer for controlling scanning
 	bool mBeaconSleep = false;				///< Scanner sleep mode flag
-	bool mBeaconFilter = true;
+	std::atomic<bool> mBeaconFilter{true};
 
 	/**
 	 * @brief Stack synchronization callback for iBeacon receiver mode
@@ -396,7 +396,7 @@ protected:
 public:
 	static const char *device_name; ///< Bluetooth device name
 
-	inline EBTMode getMode() { return mMode; };
+	inline EBTMode getMode() { return mMode.load(std::memory_order_acquire); };
 
 	/// The single class instance.
 	/*!
@@ -417,7 +417,7 @@ public:
 	 *
 	 * @return true if the task is running, false otherwise
 	 */
-	static inline bool isRun() { return (theSingleInstance != nullptr); };
+	static inline bool isRun() { return (__atomic_load_n(&theSingleInstance, __ATOMIC_ACQUIRE) != nullptr); };
 
 #ifdef CONFIG_BLE_DATA_IBEACON_TX
 	/// Enable iBeacon mode.
@@ -460,9 +460,10 @@ public:
 	*/
 	inline bool setData(onBLEDataRx *onRx, onBLEDataRx *onRx2, onBLEConnect *onConnect = nullptr)
 	{
-		sendCmd(MSG_INIT_DATA3, 0, (uint32_t)onConnect);
-		sendCmd(MSG_INIT_DATA2, 0, (uint32_t)onRx2);
-		return sendCmd(MSG_INIT_DATA, 0, (uint32_t)onRx);
+		return sendCmd(MSG_OFF) &&
+		       sendCmd(MSG_INIT_DATA3, 0, (uint32_t)onConnect) &&
+		       sendCmd(MSG_INIT_DATA2, 0, (uint32_t)onRx2) &&
+		       sendCmd(MSG_INIT_DATA, 0, (uint32_t)onRx);
 	};
 
 	/// Send data to the second channel.
@@ -482,8 +483,9 @@ public:
 	*/
 	inline bool setData(onBLEDataRx *onRx, onBLEConnect *onConnect = nullptr)
 	{
-		sendCmd(MSG_INIT_DATA3, 0, (uint32_t)onConnect);
-		return sendCmd(MSG_INIT_DATA, 0, (uint32_t)onRx);
+		return sendCmd(MSG_OFF) &&
+		       sendCmd(MSG_INIT_DATA3, 0, (uint32_t)onConnect) &&
+		       sendCmd(MSG_INIT_DATA, 0, (uint32_t)onRx);
 	};
 #endif
 

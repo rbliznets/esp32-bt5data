@@ -28,6 +28,8 @@
 #include "esp_random.h"
 
 #include "CTrace.h"
+#include <algorithm>
+#include <climits>
 #include <cstring>
 
 #ifdef CONFIG_ESP_TASK_WDT
@@ -119,6 +121,13 @@ const char *CBTTask::device_name = CONFIG_BLE_DATA_DEVICE_NAME; // Device name f
  */
 int CBTTask::gatt_svr_chr_write(struct os_mbuf *om, uint16_t chn)
 {
+    if (om == nullptr)
+        return BLE_ATT_ERR_UNLIKELY;
+
+    CBTTask *inst = __atomic_load_n(&theSingleInstance, __ATOMIC_ACQUIRE);
+    if ((inst == nullptr) || !inst->CBaseTask::isRun())
+        return BLE_ATT_ERR_INSUFFICIENT_RES;
+
     uint16_t om_len;  // Length of received data
     int rc;           // Return code
     STaskMessage msg; // Message to send to the task
@@ -129,13 +138,18 @@ int CBTTask::gatt_svr_chr_write(struct os_mbuf *om, uint16_t chn)
         return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN; // Error: empty packet
     }
 
+    uint8_t *buf = nullptr;
 #ifdef CONFIG_BLE_DATA_SECOND_CHANNEL
     // Determine message type based on channel
     if (chn == 2)
-        allocNewMsg(&msg, MSG_READ_DATA2, om_len, true); // Second channel
+        buf = allocNewMsg(&msg, MSG_READ_DATA2, om_len, true); // Second channel
     else
 #endif
-        allocNewMsg(&msg, MSG_READ_DATA, om_len, true); // First channel
+        buf = allocNewMsg(&msg, MSG_READ_DATA, om_len, true); // First channel
+    if (buf == nullptr)
+    {
+        return BLE_ATT_ERR_INSUFFICIENT_RES;
+    }
 
     // Copy data from the BLE buffer to our message
     rc = ble_hs_mbuf_to_flat(om, msg.msgBody, om_len, nullptr);
@@ -145,8 +159,12 @@ int CBTTask::gatt_svr_chr_write(struct os_mbuf *om, uint16_t chn)
         return BLE_ATT_ERR_UNLIKELY; // Copy error
     }
 
-    // Send message to the Bluetooth task
-    CBTTask::Instance()->sendMessage(&msg, portMAX_DELAY, true);
+    // Non-blocking send from NimBLE host task: blocking here with portMAX_DELAY
+    // can deadlock with CBTTask waiting for NimBLE to release mbufs.
+    if (!inst->sendMessage(&msg, 0, true))
+    {
+        return BLE_ATT_ERR_INSUFFICIENT_RES;
+    }
     return 0;
 }
 
@@ -207,16 +225,18 @@ CBTTask *CBTTask::theSingleInstance = nullptr;
  */
 CBTTask *CBTTask::Instance()
 {
-    if (theSingleInstance == nullptr)
+    CBTTask *inst = __atomic_load_n(&theSingleInstance, __ATOMIC_ACQUIRE);
+    if (inst == nullptr)
     {
         // Create a new instance if it doesn't exist yet
-        theSingleInstance = new CBTTask();
+        inst = new CBTTask();
         // Подписка на task watchdog: ожидание в цикле ограничено TASK_MAX_BLOCK_TIME
-        theSingleInstance->mWdtSubscribe = true;
+        inst->mWdtSubscribe = true;
+        __atomic_store_n(&theSingleInstance, inst, __ATOMIC_RELEASE);
         // Initialize the base task
-        theSingleInstance->CBaseTask::init(BTTASK_NAME, BTTASK_STACKSIZE, BTTASK_PRIOR, BTTASK_LENGTH, BTTASK_CPU, BTTASK_PSRAM);
+        inst->CBaseTask::init(BTTASK_NAME, BTTASK_STACKSIZE, BTTASK_PRIOR, BTTASK_LENGTH, BTTASK_CPU, BTTASK_PSRAM);
     }
-    return theSingleInstance;
+    return inst;
 };
 
 /**
@@ -224,19 +244,20 @@ CBTTask *CBTTask::Instance()
  */
 void CBTTask::free()
 {
-    if (theSingleInstance != nullptr)
+    CBTTask *inst = __atomic_load_n(&theSingleInstance, __ATOMIC_ACQUIRE);
+    if (inst != nullptr)
     {
-        // Send a command to terminate the task
-        theSingleInstance->sendCmd(MSG_END_TASK);
-        // Wait for the task to finish
-        do
+        // Send a high-priority command to terminate the task
+        if (inst->CBaseTask::isRun())
         {
-            vTaskDelay(1);
+            STaskMessage msg{};
+            msg.msgID = MSG_END_TASK;
+            inst->sendMessageFront(&msg, portMAX_DELAY, false);
         }
-        while (theSingleInstance->mTaskQueue != nullptr);
-        // Delete the instance
-        delete theSingleInstance;
-        theSingleInstance = nullptr;
+        // Wait for run() and NimBLE deinit to complete before clearing/deleting instance
+        inst->waitForExit();
+        __atomic_store_n(&theSingleInstance, nullptr, __ATOMIC_RELEASE);
+        delete inst;
     }
 }
 
@@ -248,14 +269,14 @@ CBTTask::CBTTask() : CBaseTask(), CLock(true)
     // Initialize class members with default values
     mManufacturerData = nullptr;
     mManufacturerDataSize = 0;
-    mMode = EBTMode::Off;
+    mMode.store(EBTMode::Off, std::memory_order_relaxed);
     mConnect.store(false);
     mConnHandle.store(BLE_HS_CONN_HANDLE_NONE);
     mOnRx = nullptr;
 #ifdef CONFIG_BLE_DATA_SECOND_CHANNEL
     mOnRx2 = nullptr;
 #endif
-    mOnConnect = nullptr;
+    mOnConnect.store(nullptr, std::memory_order_relaxed);
 #ifdef CONFIG_BLE_DATA_IBEACON_SCAN
     mOnBeacon = nullptr;
     mBeaconSleep = false;
@@ -271,6 +292,10 @@ CBTTask::CBTTask() : CBaseTask(), CLock(true)
 #else
     mTxQueue = xQueueCreate(BTTASK_TX_LENGTH, sizeof(STaskMessage));
 #endif
+    if (mTxQueue == nullptr)
+    {
+        ESP_LOGE(TAG, "Failed to create mTxQueue");
+    }
 }
 
 /**
@@ -278,11 +303,15 @@ CBTTask::CBTTask() : CBaseTask(), CLock(true)
  */
 CBTTask::~CBTTask()
 {
+    if (mTxQueue != nullptr)
+    {
 #ifdef CONFIG_SPIRAM
-    vQueueDeleteWithCaps(mTxQueue);
+        vQueueDeleteWithCaps(mTxQueue);
 #else
-    vQueueDelete(mTxQueue);
+        vQueueDelete(mTxQueue);
 #endif
+        mTxQueue = nullptr;
+    }
 }
 
 /**
@@ -391,45 +420,57 @@ void CBTTask::ble_scan()
  */
 void CBTTask::ble_rx_adv(const uint8_t *data, uint8_t length, const ble_addr_t &addr, int8_t rssi)
 {
+    CBTTask *inst = __atomic_load_n(&theSingleInstance, __ATOMIC_ACQUIRE);
+    if (inst == nullptr)
+        return;
+
     struct ble_hs_adv_fields fields; // Advertising data fields
     STaskMessage msg;
     SBeacon *beacon; // Structure for iBeacon data
     SMac *mac;       // Structure for MAC address
 
-    if (CBTTask::Instance()->mBeaconFilter)
+    if (inst->mBeaconFilter.load(std::memory_order_acquire) && (data != nullptr) && (length > 0))
     {
         // Parse advertising fields
         if (ble_hs_adv_parse_fields(&fields, data, length) == 0)
         {
             // Eddystone-UID only: service data = UUID 0xFEAA (2) + frame type 0x00 (1) + Tx power (1)
             // + namespace (10) + instance (6) [+ RFU (2)]. URL/TLM/EID frames carry no stable ID.
-            if (fields.uuids16_is_complete && (fields.num_uuids16 > 0) && (fields.uuids16->value == 0xFEAA) &&
+            if (fields.uuids16_is_complete && (fields.num_uuids16 > 0) && (fields.uuids16 != nullptr) &&
+                (fields.uuids16->value == 0xFEAA) &&
+                (fields.svc_data_uuid16 != nullptr) &&
                 (fields.svc_data_uuid16_len >= 20) &&
                 (fields.svc_data_uuid16[0] == 0xAA) && (fields.svc_data_uuid16[1] == 0xFE) &&
                 (fields.svc_data_uuid16[2] == 0x00))
             {
                 // Create a message with Eddystone data
                 beacon = (SBeacon *)allocNewMsg(&msg, MSG_BEACON_DATA, sizeof(SBeacon), true);
+                if (beacon == nullptr)
+                    return;
                 std::memcpy(beacon->uuid.data(), &fields.svc_data_uuid16[4], 16);           // Namespace + Instance
                 beacon->major = fields.svc_data_uuid16[1] + fields.svc_data_uuid16[0] * 256; // 0xAAFE
                 beacon->minor = fields.svc_data_uuid16[2];                                   // Type
-                beacon->power = -((int8_t)fields.svc_data_uuid16[3]);                        // Power
+                beacon->power = static_cast<int8_t>(fields.svc_data_uuid16[3]);              // Signed dBm Tx power
                 beacon->rssi = rssi;                                                         // RSSI
-                CBTTask::Instance()->sendMessage(&msg, 10, true);                            // Send message
+                inst->sendMessage(&msg, 10, true);                                           // Send message
                 return;
             }
 
             // Check if the device is an iBeacon
-            if ((fields.mfg_data_len == 25) && (fields.mfg_data[0] == 0x4c) && (fields.mfg_data[1] == 0) && (fields.mfg_data[2] == 0x02) && (fields.mfg_data[3] == 0x15))
+            if ((fields.mfg_data != nullptr) && (fields.mfg_data_len == 25) &&
+                (fields.mfg_data[0] == 0x4c) && (fields.mfg_data[1] == 0) &&
+                (fields.mfg_data[2] == 0x02) && (fields.mfg_data[3] == 0x15))
             {
                 // Create a message with iBeacon data
                 beacon = (SBeacon *)allocNewMsg(&msg, MSG_BEACON_DATA, sizeof(SBeacon), true);
+                if (beacon == nullptr)
+                    return;
                 std::memcpy(beacon->uuid.data(), &fields.mfg_data[4], 16);       // Copy UUID
                 beacon->major = fields.mfg_data[21] + fields.mfg_data[20] * 256; // Major
                 beacon->minor = fields.mfg_data[23] + fields.mfg_data[22] * 256; // Minor
-                beacon->power = fields.mfg_data[24];                             // Power
+                beacon->power = static_cast<int8_t>(fields.mfg_data[24]);        // Power
                 beacon->rssi = rssi;                                             // RSSI
-                CBTTask::Instance()->sendMessage(&msg, 10, true);                // Send message
+                inst->sendMessage(&msg, 10, true);                               // Send message
                 return;
             }
         }
@@ -438,9 +479,11 @@ void CBTTask::ble_rx_adv(const uint8_t *data, uint8_t length, const ble_addr_t &
     if (addr.type == BLE_ADDR_PUBLIC)
     {
         mac = (SMac *)allocNewMsg(&msg, MSG_MAC_DATA, sizeof(SMac), true);
+        if (mac == nullptr)
+            return;
         std::memcpy(mac->mac.data(), addr.val, 6); // Copy MAC
         mac->rssi = rssi;                          // RSSI (before sending: the receiver frees the body)
-        CBTTask::Instance()->sendMessage(&msg, 10, true);
+        inst->sendMessage(&msg, 10, true);
     }
 }
 
@@ -524,14 +567,17 @@ void CBTTask::ble_app_set_addr()
  */
 void CBTTask::ble_advertise_beacon()
 {
+    CBTTask *inst = __atomic_load_n(&theSingleInstance, __ATOMIC_ACQUIRE);
+    if (inst == nullptr)
+        return;
     struct ble_gap_adv_params adv_params; // Advertising parameters
     int rc;
 
     // Set the advertising data for iBeacon
-    rc = ble_ibeacon_set_adv_data(CBTTask::Instance()->mBeaconID,
-                                  CBTTask::Instance()->mBeaconMajor,
-                                  CBTTask::Instance()->mBeaconMinor,
-                                  CBTTask::Instance()->mBeaconTx);
+    rc = ble_ibeacon_set_adv_data(inst->mBeaconID,
+                                  inst->mBeaconMajor,
+                                  inst->mBeaconMinor,
+                                  inst->mBeaconTx);
     if (rc != 0)
     {
         ESP_LOGE(TAG, "error setting advertisement iBeacon; rc=%d", rc);
@@ -557,6 +603,11 @@ void CBTTask::ble_advertise_beacon()
  */
 int CBTTask::ble_server_gap_event(struct ble_gap_event *event, void *arg)
 {
+    (void)arg;
+    CBTTask *inst = __atomic_load_n(&theSingleInstance, __ATOMIC_ACQUIRE);
+    if ((inst == nullptr) || (event == nullptr))
+        return 0;
+
     switch (event->type)
     {
     case BLE_GAP_EVENT_CONNECT:
@@ -564,16 +615,16 @@ int CBTTask::ble_server_gap_event(struct ble_gap_event *event, void *arg)
         if (event->connect.status != 0)
         {
             ESP_LOGW(TAG, "Connection failed");
-            CBTTask::Instance()->mConnHandle.store(BLE_HS_CONN_HANDLE_NONE);
-            CBTTask::Instance()->mConnect.store(false);
+            inst->mConnHandle.store(BLE_HS_CONN_HANDLE_NONE);
+            inst->mConnect.store(false);
             /* Connection failed - resume advertising */
             ble_advertise_data();
         }
         else
         {
             ESP_LOGI(TAG, "Connection established");
-            CBTTask::Instance()->mConnHandle.store(event->connect.conn_handle);
-            CBTTask::Instance()->mConnect.store(true);
+            inst->mConnHandle.store(event->connect.conn_handle);
+            inst->mConnect.store(true);
 #ifdef CONFIG_BLE_DATA_PAIRING
             {
                 // Сопряжение предлагаем сами: новый клиент сопрягается по Just Works,
@@ -584,8 +635,8 @@ int CBTTask::ble_server_gap_event(struct ble_gap_event *event, void *arg)
             }
 #endif
             // Call the connection callback
-            if (CBTTask::Instance()->mOnConnect != nullptr)
-                CBTTask::Instance()->mOnConnect(true);
+            if (onBLEConnect *cb = inst->mOnConnect.load(std::memory_order_acquire))
+                cb(true);
         }
         return 0;
 
@@ -612,11 +663,11 @@ int CBTTask::ble_server_gap_event(struct ble_gap_event *event, void *arg)
     case BLE_GAP_EVENT_DISCONNECT:
         // Disconnection event
         ESP_LOGW(TAG, "disconnect; reason=%d", event->disconnect.reason);
-        CBTTask::Instance()->mConnect.store(false);
-        CBTTask::Instance()->mConnHandle.store(BLE_HS_CONN_HANDLE_NONE);
+        inst->mConnect.store(false);
+        inst->mConnHandle.store(BLE_HS_CONN_HANDLE_NONE);
         // Call the disconnection callback
-        if (CBTTask::Instance()->mOnConnect != nullptr)
-            CBTTask::Instance()->mOnConnect(false);
+        if (onBLEConnect *cb = inst->mOnConnect.load(std::memory_order_acquire))
+            cb(false);
         ble_advertise_data(); // Resume advertising
         return 0;
 
@@ -630,31 +681,53 @@ int CBTTask::ble_server_gap_event(struct ble_gap_event *event, void *arg)
  */
 void CBTTask::ble_advertise_data()
 {
+    CBTTask *inst = __atomic_load_n(&theSingleInstance, __ATOMIC_ACQUIRE);
+    if (inst == nullptr)
+        return;
+
+    uint8_t mfgCopy[255];
+    uint8_t mfgLen = 0;
+    inst->lock();
+    if ((inst->mManufacturerData != nullptr) && (inst->mManufacturerDataSize > 0))
+    {
+        mfgLen = inst->mManufacturerDataSize;
+        std::memcpy(mfgCopy, inst->mManufacturerData, mfgLen);
+    }
+    inst->unlock();
+
 #ifdef CONFIG_BT_NIMBLE_EXT_ADV
     int rc;
     struct ble_gap_ext_adv_params params; // Extended advertising parameters
     struct ble_hs_adv_fields adv_fields;  // Advertising data fields
-    struct os_mbuf *data;                 // Buffer for advertising data
+    struct os_mbuf *data = nullptr;       // Buffer for advertising data
 
     memset(&params, 0, sizeof(params));
 
 #ifdef CONFIG_BLE_DATA_EXT_ADV_RANDOM_ADDR
     /* Random (NRPA) address: it is generated once, so it changes on every start */
-    if (CBTTask::Instance()->mAddr.type == 0)
+    if (inst->mAddr.type == 0)
     {
-        rc = ble_hs_id_gen_rnd(1, &(CBTTask::Instance()->mAddr));
-        assert(rc == 0);
+        rc = ble_hs_id_gen_rnd(1, &(inst->mAddr));
+        if (rc != 0)
+        {
+            ESP_LOGE(TAG, "ble_hs_id_gen_rnd failed; rc=%d", rc);
+            return;
+        }
     }
     params.own_addr_type = BLE_OWN_ADDR_RANDOM;
 #else
     /* Device identity address, the same as legacy advertising uses.
      * A device without a public address has a static random one. */
-    params.own_addr_type = CBTTask::Instance()->own_addr_type;
+    params.own_addr_type = inst->own_addr_type;
     if (params.own_addr_type == BLE_OWN_ADDR_RANDOM)
     {
-        CBTTask::Instance()->mAddr.type = BLE_ADDR_RANDOM;
-        rc = ble_hs_id_copy_addr(BLE_ADDR_RANDOM, CBTTask::Instance()->mAddr.val, NULL);
-        assert(rc == 0);
+        inst->mAddr.type = BLE_ADDR_RANDOM;
+        rc = ble_hs_id_copy_addr(BLE_ADDR_RANDOM, inst->mAddr.val, NULL);
+        if (rc != 0)
+        {
+            ESP_LOGE(TAG, "ble_hs_id_copy_addr failed; rc=%d", rc);
+            return;
+        }
     }
 #endif
     params.primary_phy = BLE_HCI_LE_PHY_1M;
@@ -666,9 +739,11 @@ void CBTTask::ble_advertise_data()
     params.connectable = 1; // Connectable advertising
 
     const char *name = ble_svc_gap_device_name(); // Get the device name
+    if (name == nullptr)
+        name = "";
+    const size_t nameLen = std::strlen(name);
 
-    CBTTask::Instance()->lock();
-    int size = (CBTTask::Instance()->mManufacturerDataSize + strlen(name));
+    const size_t size = static_cast<size_t>(mfgLen) + nameLen;
     // Allocate buffer for advertising data
     if (size > 20)
     {
@@ -680,17 +755,31 @@ void CBTTask::ble_advertise_data()
         params.scannable = 1;
         params.legacy_pdu = 1;
     }
-    assert(data);
+    if (data == nullptr)
+    {
+        ESP_LOGE(TAG, "os_msys_get_pkthdr failed");
+        return;
+    }
 
     /* Configure instance 1 */
     rc = ble_gap_ext_adv_configure(1, &params, NULL, CBTTask::ble_server_gap_event, NULL);
-    assert(rc == 0);
+    if (rc != 0)
+    {
+        ESP_LOGE(TAG, "ble_gap_ext_adv_configure failed; rc=%d", rc);
+        os_mbuf_free_chain(data);
+        return;
+    }
 
     /* A random address has to be given to the instance explicitly */
     if (params.own_addr_type == BLE_OWN_ADDR_RANDOM)
     {
-        rc = ble_gap_ext_adv_set_addr(1, &(CBTTask::Instance()->mAddr));
-        assert(rc == 0);
+        rc = ble_gap_ext_adv_set_addr(1, &(inst->mAddr));
+        if (rc != 0)
+        {
+            ESP_LOGE(TAG, "ble_gap_ext_adv_set_addr failed; rc=%d", rc);
+            os_mbuf_free_chain(data);
+            return;
+        }
     }
 
     memset(&adv_fields, 0, sizeof(adv_fields));
@@ -703,7 +792,7 @@ void CBTTask::ble_advertise_data()
                        BLE_HS_ADV_F_BREDR_UNSUP;
 
     adv_fields.name = (const uint8_t *)name;
-    adv_fields.name_len = strlen(name);
+    adv_fields.name_len = static_cast<uint8_t>(std::min<size_t>(nameLen, UINT8_MAX));
     adv_fields.name_is_complete = 1;
 
     // Set the service UUID
@@ -713,19 +802,32 @@ void CBTTask::ble_advertise_data()
     adv_fields.uuids16_is_complete = 1;
 
     // Set the manufacturer data
-    adv_fields.mfg_data = CBTTask::Instance()->mManufacturerData;
-    adv_fields.mfg_data_len = CBTTask::Instance()->mManufacturerDataSize;
+    adv_fields.mfg_data = (mfgLen > 0) ? mfgCopy : nullptr;
+    adv_fields.mfg_data_len = mfgLen;
 
     rc = ble_hs_adv_set_fields_mbuf(&adv_fields, data);
-    CBTTask::Instance()->unlock();
-    assert(rc == 0);
+    if (rc != 0)
+    {
+        ESP_LOGE(TAG, "ble_hs_adv_set_fields_mbuf failed; rc=%d", rc);
+        os_mbuf_free_chain(data);
+        return;
+    }
 
+    // ble_gap_ext_adv_set_data unconditionally frees `data` on both success and error.
     rc = ble_gap_ext_adv_set_data(1, data);
-    assert(rc == 0);
+    if (rc != 0)
+    {
+        ESP_LOGE(TAG, "ble_gap_ext_adv_set_data failed; rc=%d", rc);
+        return;
+    }
 
     /* Start advertising */
     rc = ble_gap_ext_adv_start(1, 0, 0);
-    assert(rc == 0);
+    if (rc != 0)
+    {
+        ESP_LOGE(TAG, "ble_gap_ext_adv_start failed; rc=%d", rc);
+        return;
+    }
 #else
     // Standard advertising
     struct ble_gap_adv_params adv_params;
@@ -734,8 +836,10 @@ void CBTTask::ble_advertise_data()
     int rc;
 
     name = ble_svc_gap_device_name();
-    CBTTask::Instance()->lock();
-    bool compact = (CBTTask::Instance()->mManufacturerDataSize + strlen(name)) > 16;
+    if (name == nullptr)
+        name = "";
+    const size_t nameLen = std::strlen(name);
+    bool compact = (static_cast<size_t>(mfgLen) + nameLen) > 16;
     struct ble_hs_adv_fields scan_response_fields;
     memset(&scan_response_fields, 0, sizeof scan_response_fields);
 
@@ -761,7 +865,7 @@ void CBTTask::ble_advertise_data()
     fields.tx_pwr_lvl = BLE_HS_ADV_TX_PWR_LVL_AUTO;
 
     fields.name = (uint8_t *)name;
-    if (compact && (strlen(name) > 11))
+    if (compact && (nameLen > 11))
     {
         // Compact name in main advertisement
         fields.name_len = 11;
@@ -769,12 +873,12 @@ void CBTTask::ble_advertise_data()
 
         // Full name in scan response
         scan_response_fields.name = (uint8_t *)name;
-        scan_response_fields.name_len = strlen(name);
+        scan_response_fields.name_len = static_cast<uint8_t>(std::min<size_t>(nameLen, UINT8_MAX));
         scan_response_fields.name_is_complete = 1;
     }
     else
     {
-        fields.name_len = strlen(name);
+        fields.name_len = static_cast<uint8_t>(std::min<size_t>(nameLen, UINT8_MAX));
         fields.name_is_complete = 1;
     }
 
@@ -784,13 +888,13 @@ void CBTTask::ble_advertise_data()
     fields.num_uuids16 = 1;
     fields.uuids16_is_complete = 1;
 
-    fields.mfg_data = CBTTask::Instance()->mManufacturerData;
+    fields.mfg_data = (mfgLen > 0) ? mfgCopy : nullptr;
     if (compact)
     {
         // Compact manufacturer data
-        fields.mfg_data_len = 5;
-        scan_response_fields.mfg_data = CBTTask::Instance()->mManufacturerData;
-        scan_response_fields.mfg_data_len = CBTTask::Instance()->mManufacturerDataSize;
+        fields.mfg_data_len = std::min<uint8_t>(mfgLen, 5);
+        scan_response_fields.mfg_data = (mfgLen > 0) ? mfgCopy : nullptr;
+        scan_response_fields.mfg_data_len = mfgLen;
 
         rc = ble_gap_adv_rsp_set_fields(&scan_response_fields);
         if (rc != 0)
@@ -800,11 +904,10 @@ void CBTTask::ble_advertise_data()
     }
     else
     {
-        fields.mfg_data_len = CBTTask::Instance()->mManufacturerDataSize;
+        fields.mfg_data_len = mfgLen;
     }
 
     rc = ble_gap_adv_set_fields(&fields);
-    CBTTask::Instance()->unlock();
     if (rc != 0)
     {
         ESP_LOGE(TAG, "error setting advertisement data; rc=%d", rc);
@@ -815,7 +918,7 @@ void CBTTask::ble_advertise_data()
     memset(&adv_params, 0, sizeof adv_params);
     adv_params.conn_mode = BLE_GAP_CONN_MODE_UND; // Undirected advertising
     adv_params.disc_mode = BLE_GAP_DISC_MODE_GEN; // General discovery
-    rc = ble_gap_adv_start(CBTTask::Instance()->own_addr_type, nullptr, BLE_HS_FOREVER,
+    rc = ble_gap_adv_start(inst->own_addr_type, nullptr, BLE_HS_FOREVER,
                            &adv_params, ble_server_gap_event, nullptr);
     if (rc != 0)
     {
@@ -831,6 +934,9 @@ void CBTTask::ble_advertise_data()
  */
 void CBTTask::ble_on_sync_data()
 {
+    CBTTask *inst = __atomic_load_n(&theSingleInstance, __ATOMIC_ACQUIRE);
+    if (inst == nullptr)
+        return;
     int rc;
 
     // Ensure the address is set correctly
@@ -842,7 +948,7 @@ void CBTTask::ble_on_sync_data()
     }
 
     /* Determine the address type to use for advertising */
-    rc = ble_hs_id_infer_auto(0, &CBTTask::Instance()->own_addr_type);
+    rc = ble_hs_id_infer_auto(0, &inst->own_addr_type);
     if (rc != 0)
     {
         ESP_LOGE(TAG, "error determining address type; rc=%d", rc);
@@ -887,14 +993,15 @@ int CBTTask::gatt_svr_init()
 EBTMode CBTTask::init_bt(EBTMode mode)
 {
     // Check if Bluetooth is already initialized or mode is Off
-    if ((mMode != EBTMode::Off) || (mode == EBTMode::Off))
-        return mMode;
+    const EBTMode curMode = mMode.load(std::memory_order_acquire);
+    if ((curMode != EBTMode::Off) || (mode == EBTMode::Off))
+        return curMode;
 
     esp_err_t ret = nimble_port_init(); // Initialize the NimBLE port
     if (ret != ESP_OK)
     {
         ESP_LOGE(TAG, "Failed to init nimble %d ", ret);
-        return mMode;
+        return curMode;
     }
 
     // Set callback functions
@@ -929,13 +1036,18 @@ EBTMode CBTTask::init_bt(EBTMode mode)
         ble_hs_cfg.sm_their_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
 #endif
         if (gatt_svr_init() != 0)
+        {
             ESP_LOGE(TAG, "Register custom service failed");
+            nimble_port_deinit();
+            return curMode;
+        }
         if (ble_svc_gap_device_name_set(CBTTask::device_name) != 0)
             ESP_LOGE(TAG, "Set the default device name failed");
         break;
     default:
         ESP_LOGE(TAG, "Wrong mode %d ", (int)mode);
-        break;
+        nimble_port_deinit();
+        return curMode;
     }
 
     // Initialize the store configuration
@@ -955,8 +1067,8 @@ EBTMode CBTTask::init_bt(EBTMode mode)
     esp_sleep_enable_bt_wakeup();
 #endif
 
-    mMode = mode;
-    return mMode;
+    mMode.store(mode, std::memory_order_release);
+    return mode;
 }
 
 /**
@@ -964,7 +1076,7 @@ EBTMode CBTTask::init_bt(EBTMode mode)
  */
 void CBTTask::deinit_bt()
 {
-    if (mMode == EBTMode::Off)
+    if (mMode.load(std::memory_order_acquire) == EBTMode::Off)
         return;
     // ble_hs_start() выполняется не здесь, а в задаче nimble_host, которую init_bt()
     // создаёт последней. Пока хост не поднялся, ble_hs_stop() внутри nimble_port_stop()
@@ -979,7 +1091,12 @@ void CBTTask::deinit_bt()
     {
         TRACE_ERROR("nimble_port_stop failed", rc);
     }
-    nimble_port_deinit(); // Deinitialize the NimBLE port
+    else
+    {
+        esp_err_t deinitErr = nimble_port_deinit(); // Deinitialize the NimBLE port
+        if (deinitErr != ESP_OK)
+            ESP_LOGE(TAG, "nimble_port_deinit failed: %d", deinitErr);
+    }
 #if CONFIG_PM_ENABLE
     esp_sleep_disable_bt_wakeup(); // парно с init_bt, см. комментарий там
 #endif
@@ -987,7 +1104,8 @@ void CBTTask::deinit_bt()
 #ifdef CONFIG_BLE_DATA_SECOND_CHANNEL
     mOnRx2 = nullptr;
 #endif
-    mMode = EBTMode::Off;
+    mOnConnect.store(nullptr, std::memory_order_release);
+    mMode.store(EBTMode::Off, std::memory_order_release);
     mConnect.store(false);
     mConnHandle.store(BLE_HS_CONN_HANDLE_NONE);
 }
@@ -1008,6 +1126,11 @@ void CBTTask::ble_host_task(void *param)
  */
 void CBTTask::dropWaiting()
 {
+    if (mTxQueue == nullptr)
+    {
+        mTxWait = false;
+        return;
+    }
     STaskMessage msg;
 
     while (xQueueReceive(mTxQueue, &msg, 0) == pdTRUE)
@@ -1029,6 +1152,8 @@ void CBTTask::dropWaiting()
  */
 void CBTTask::sendWaiting()
 {
+    if (mTxQueue == nullptr)
+        return;
     STaskMessage msg;
     struct os_mbuf *txom;
     int er;
@@ -1098,12 +1223,14 @@ void CBTTask::run()
     if (nvs_open("nvs", NVS_READWRITE, &nvs_handle) == ESP_OK)
     {
         size_t sz = sizeof(mBeaconID);
-        nvs_get_u8(nvs_handle, "btx", &mBeaconTx);
-        if (nvs_get_blob(nvs_handle, "beacon", mBeaconID, &sz) != ESP_OK)
+        esp_err_t btxErr = nvs_get_u8(nvs_handle, "btx", &mBeaconTx);
+        if ((btxErr != ESP_OK) && (btxErr != ESP_ERR_NVS_NOT_FOUND))
+            ESP_LOGW(TAG, "nvs_get_u8(btx) failed: %d", btxErr);
+        if ((nvs_get_blob(nvs_handle, "beacon", mBeaconID, &sz) != ESP_OK) || (sz != sizeof(mBeaconID)))
         {
             esp_fill_random(mBeaconID, sizeof(mBeaconID)); // Generate a random ID
-            nvs_set_blob(nvs_handle, "beacon", mBeaconID, sizeof(mBeaconID));
-            nvs_commit(nvs_handle);
+            if (nvs_set_blob(nvs_handle, "beacon", mBeaconID, sizeof(mBeaconID)) == ESP_OK)
+                nvs_commit(nvs_handle);
         }
         nvs_close(nvs_handle);
     }
@@ -1124,13 +1251,15 @@ void CBTTask::run()
     {
         // Process incoming messages. While the main channel data waits for the stack,
         // the task wakes up by timeout to offer it again.
-        while (getMessage(&msg, (uxQueueMessagesWaiting(mTxQueue) == 0) ? TASK_MAX_BLOCK_TIME : pdMS_TO_TICKS(BT_TX_RETRY_MS)))
+        while (getMessage(&msg, ((mTxQueue == nullptr) || (uxQueueMessagesWaiting(mTxQueue) == 0)) ? TASK_MAX_BLOCK_TIME : pdMS_TO_TICKS(BT_TX_RETRY_MS)))
         {
             switch (msg.msgID)
             {
 #ifdef CONFIG_BLE_DATA_IBEACON_TX
             case MSG_INIT_BEACON_TX:
+#ifdef CONFIG_BLE_DATA_IBEACON_SCAN
                 mBeaconTimer.reset(); // до deinit_bt() - см. комментарий в endTask
+#endif
                 deinit_bt();
                 mBeaconMajor = msg.shortParam;
                 mBeaconMinor = msg.paramID;
@@ -1139,10 +1268,11 @@ void CBTTask::run()
 #endif
 #ifdef CONFIG_BLE_DATA_IBEACON_SCAN
             case MSG_INIT_BEACON_RX:
+                mBeaconTimer.reset(); // до deinit_bt() - см. комментарий в endTask
                 deinit_bt();
                 mOnBeacon = (onBeaconRx *)msg.msgBody;
-                mBeaconSleepTime = (msg.shortParam & 0x7fff) * 1000;
-                mBeaconFilter = (msg.shortParam & 0x8000) != 0;
+                mBeaconSleepTime = (msg.shortParam & 0x7fff) * 1000U;
+                mBeaconFilter.store((msg.shortParam & 0x8000) != 0, std::memory_order_release);
                 init_bt(EBTMode::iBeaconRx);
                 if (!mBeaconTimer)
                 {
@@ -1176,20 +1306,32 @@ void CBTTask::run()
                 {
                     if (mBeaconSleep)
                     {
-                        if (mMode == EBTMode::Off)
+                        if (mMode.load(std::memory_order_acquire) == EBTMode::Off)
                         {
                             init_bt(EBTMode::iBeaconRx);
                             mBeaconTimer->start(this, ETimerEvent::SendBack, CONFIG_BLE_DATA_IBEACON_SCAN_TIMER);
+                            mBeaconSleep = false;
                         }
                     }
-                    else if (mMode == EBTMode::iBeaconRx)
+                    else if (mMode.load(std::memory_order_acquire) == EBTMode::iBeaconRx)
                     {
-                        deinit_bt();
-                        if (mOnBeacon != nullptr)
-                            mOnBeacon(nullptr, nullptr);
-                        mBeaconTimer->start(this, ETimerEvent::SendBack, mBeaconSleepTime);
+                        if (mBeaconSleepTime > 0)
+                        {
+                            deinit_bt();
+                            if (mOnBeacon != nullptr)
+                                mOnBeacon(nullptr, nullptr);
+                            mBeaconTimer->start(this, ETimerEvent::SendBack, mBeaconSleepTime);
+                            mBeaconSleep = true;
+                        }
+                        else
+                        {
+                            // Continuous scan (sleep == 0): never call CSoftwareTimer::start() with 0 ms.
+                            if (mOnBeacon != nullptr)
+                                mOnBeacon(nullptr, nullptr);
+                            mBeaconTimer->start(this, ETimerEvent::SendBack, CONFIG_BLE_DATA_IBEACON_SCAN_TIMER);
+                            mBeaconSleep = false;
+                        }
                     }
-                    mBeaconSleep = !mBeaconSleep;
                 }
                 break;
 #endif
@@ -1205,10 +1347,10 @@ void CBTTask::run()
 #endif
                 break;
             case MSG_OFF:
-                deinit_bt();
 #ifdef CONFIG_BLE_DATA_IBEACON_SCAN
-                mBeaconTimer.reset();
+                mBeaconTimer.reset(); // до deinit_bt() - см. комментарий в endTask
 #endif
+                deinit_bt();
                 break;
             case MSG_WRITE_DATA:
                 // Send data via BLE notification: the data is in mTxQueue,
@@ -1236,10 +1378,17 @@ void CBTTask::run()
                 // Send data via the second channel
                 if (mConnect.load() && (mConnHandle.load() != BLE_HS_CONN_HANDLE_NONE) && (!skip))
                 {
-                    const uint16_t connHandle = mConnHandle.load();
                     for (n = 0; n < 5; n++)
                     {
+                        const uint16_t connHandle = mConnHandle.load();
+                        if (!mConnect.load() || (connHandle == BLE_HS_CONN_HANDLE_NONE))
+                            break;
                         txom = ble_hs_mbuf_from_flat(msg.msgBody, msg.shortParam);
+                        if (txom == nullptr)
+                        {
+                            vTaskDelay(pdMS_TO_TICKS(100));
+                            continue;
+                        }
                         if ((er = ble_gatts_notify_custom(connHandle, ble_spp_svc_gatt_read_val_handle2, txom)) != 0)
                         {
                             vTaskDelay(pdMS_TO_TICKS(100));
@@ -1271,7 +1420,7 @@ void CBTTask::run()
                 break;
 #endif
             case MSG_INIT_DATA3:
-                mOnConnect = (onBLEConnect *)msg.msgBody;
+                mOnConnect.store((onBLEConnect *)msg.msgBody, std::memory_order_release);
                 break;
             case MSG_SET_ADV_DATA:
                 // Set advertising data
@@ -1281,7 +1430,7 @@ void CBTTask::run()
                 mManufacturerData = (uint8_t *)msg.msgBody;
                 mManufacturerDataSize = msg.shortParam;
                 unlock();
-                if ((mMode == EBTMode::Data) && (!mConnect.load()) && (ble_hs_synced()))
+                if ((mMode.load(std::memory_order_acquire) == EBTMode::Data) && (!mConnect.load()) && (ble_hs_synced()))
                 {
 #ifdef CONFIG_BT_NIMBLE_EXT_ADV
                     ble_gap_ext_adv_stop(1);
@@ -1355,8 +1504,13 @@ endTask:
  */
 bool CBTTask::sendData(uint8_t *data, size_t size, TickType_t xTicksToWait)
 {
+    if ((data == nullptr) || (size == 0) || (size > UINT16_MAX) || (mTxQueue == nullptr) || !CBaseTask::isRun())
+        return false;
+
     STaskMessage msg;
-    uint8_t *dt = allocNewMsg(&msg, MSG_WRITE_DATA, size, true);
+    uint8_t *dt = allocNewMsg(&msg, MSG_WRITE_DATA, static_cast<uint16_t>(size), true);
+    if (dt == nullptr)
+        return false;
     std::memcpy(dt, data, size);
     if (xQueueSend(mTxQueue, &msg, xTicksToWait) != pdPASS)
     {
@@ -1379,8 +1533,13 @@ bool CBTTask::sendData(uint8_t *data, size_t size, TickType_t xTicksToWait)
  */
 bool CBTTask::sendData2(uint8_t *data, size_t size, uint16_t index, TickType_t xTicksToWait)
 {
+    if ((data == nullptr) || (size == 0) || (size > (UINT16_MAX - 2)) || !CBaseTask::isRun())
+        return false;
+
     STaskMessage msg;
-    uint8_t *dt = allocNewMsg(&msg, MSG_WRITE_DATA2, size + 2, true);
+    uint8_t *dt = allocNewMsg(&msg, MSG_WRITE_DATA2, static_cast<uint16_t>(size + 2), true);
+    if (dt == nullptr)
+        return false;
     std::memcpy(&dt[2], data, size);
     dt[0] = (uint8_t)index;
     dt[1] = (uint8_t)(index >> 8);
@@ -1397,10 +1556,19 @@ bool CBTTask::sendData2(uint8_t *data, size_t size, uint16_t index, TickType_t x
  */
 bool CBTTask::setManufacturerData(uint8_t *data, size_t size, TickType_t xTicksToWait)
 {
-    STaskMessage msg;
-    if (data != nullptr)
+    if (!CBaseTask::isRun())
+        return false;
+    if (size > 255)
+        return false;
+    if ((data == nullptr) && (size > 0))
+        return false;
+
+    STaskMessage msg{};
+    if ((data != nullptr) && (size > 0))
     {
-        uint8_t *dt = allocNewMsg(&msg, MSG_SET_ADV_DATA, size, true);
+        uint8_t *dt = allocNewMsg(&msg, MSG_SET_ADV_DATA, static_cast<uint16_t>(size), true);
+        if (dt == nullptr)
+            return false;
         std::memcpy(dt, data, size);
     }
     else

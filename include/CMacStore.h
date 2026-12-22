@@ -10,6 +10,7 @@
 #include "sdkconfig.h"
 #include <list>
 #include <array>
+#include <memory>
 
 #include "CBTTask.h" // Includes definitions for SBeacon and SMac
 
@@ -37,12 +38,12 @@ class CMacStore
 protected:
     bool mBeaconEnable; ///< Flag to enable iBeacon tracking
     bool mMacEnable;    ///< Flag to enable MAC address tracking
-    CMacStoreList<std::array<uint8_t, 6>> *mWhiteList; ///< Whitelist of allowed MAC addresses
+    std::unique_ptr<CMacStoreList<std::array<uint8_t, 6>>> mWhiteList; ///< Whitelist of allowed MAC addresses
 
-    CMacStoreList<SBeacon> *mOldBeacons; ///< List of iBeacons from the previous scan
-    CMacStoreList<SBeacon> *mNewBeacons; ///< List of iBeacons from the current scan
-    CMacStoreList<SMac> *mOldMacs;       ///< List of MAC addresses from the previous scan
-    CMacStoreList<SMac> *mNewMacs;       ///< List of MAC addresses from the current scan
+    CMacStoreList<SBeacon> mOldBeacons; ///< List of iBeacons from the previous scan
+    CMacStoreList<SBeacon> mNewBeacons; ///< List of iBeacons from the current scan
+    CMacStoreList<SMac> mOldMacs;       ///< List of MAC addresses from the previous scan
+    CMacStoreList<SMac> mNewMacs;       ///< List of MAC addresses from the current scan
 
 public:
     /**
@@ -55,13 +56,15 @@ public:
      * @param[in] white Pointer to the MAC address whitelist (default nullptr)
      */
     CMacStore(bool beacon = true, bool mac = false, CMacStoreList<std::array<uint8_t, 6>> *white = nullptr);
+    CMacStore(const CMacStore &) = delete;
+    CMacStore &operator=(const CMacStore &) = delete;
 
     /**
      * @brief Destructor for the CMacStore class
      *
      * Frees the memory allocated for the data lists.
      */
-    ~CMacStore();
+    ~CMacStore() = default;
 
     /**
      * @brief Add iBeacon data
@@ -123,9 +126,10 @@ public:
      * a nlohmann::json array, reconstructing the MAC address and iBeacon information.
      *
      * @param data Pointer to the binary buffer (format: 3 byte header + device data).
+     * @param len Size of the binary buffer in bytes.
      * @return A nlohmann::json object containing an array of device data parsed from the buffer.
      */
-    static json data2json(uint8_t *data);
+    static json data2json(const uint8_t *data, size_t len);
 
 #if CONFIG_LOG_DEFAULT_LEVEL > 2
     /**
